@@ -71,6 +71,7 @@
       <label for="csv">带标签的像素 CSV（首列为标签 0–9，其余列为 0–255 像素）</label>
       <input type="file" id="csv" accept=".csv,text/csv">
       <div class="hint">续训时请重新选择同一份 CSV；内容发生变化会被拒绝，原进度保留。</div>
+      <div class="hint">大文件采用流式校验与训练，仅缓存批次级像素，并按行索引直接定位样本，整张像素矩阵无需放入内存。</div>
     </div>
     <div class="grid" style="margin-top:14px;">
       <div>

@@ -3,24 +3,74 @@
 from __future__ import annotations
 
 import os
+import shutil
 import tempfile
+import threading
 
 from flask import (Flask, jsonify, render_template, request, send_file)
 
 from trainer import Trainer, TrainingError
 
 DATA_DIR = os.environ.get("TRAINER_DATA_DIR", "/data")
-UPLOAD_DIR = os.path.join(DATA_DIR, "uploads")
+# Allow the upload/staging root to be configured independently (tests use an
+# isolated directory); defaults to ``$TRAINER_DATA_DIR/uploads``.
+UPLOAD_DIR = os.environ.get(
+    "TRAINER_UPLOAD_DIR", os.path.join(DATA_DIR, "uploads"))
+
+MAX_UPLOAD_MB = int(os.environ.get("TRAINER_MAX_UPLOAD_MB", "2048"))
+
+_upload_lock = threading.Lock()
+_swept_stale = False
 
 
 def _ensure_dirs() -> None:
     os.makedirs(UPLOAD_DIR, exist_ok=True)
 
 
+def cleanup_stale_uploads() -> None:
+    """Remove upload directories left by a hard-crashed previous process.
+
+    Resume always requires re-selecting the CSV, so an ``upload-*`` tree
+    that no live request owns is safe to discard.
+    """
+    if not os.path.isdir(UPLOAD_DIR):
+        return
+    for name in os.listdir(UPLOAD_DIR):
+        if not name.startswith("upload-"):
+            continue
+        path = os.path.join(UPLOAD_DIR, name)
+        if os.path.isdir(path):
+            shutil.rmtree(path, ignore_errors=True)
+
+
+def create_upload_dir() -> str:
+    """Create this request's private upload directory.
+
+    The first call in a process also sweeps directories left behind by a
+    hard-crashed earlier process; a lock keeps concurrent first requests
+    from deleting each other's fresh directory.
+    """
+    global _swept_stale
+    with _upload_lock:
+        _ensure_dirs()
+        if not _swept_stale:
+            cleanup_stale_uploads()
+            _swept_stale = True
+        return tempfile.mkdtemp(prefix="upload-", dir=UPLOAD_DIR)
+
+
 app = Flask(__name__)
-app.config["MAX_CONTENT_LENGTH"] = 256 * 1024 * 1024  # 256 MB
+app.config["MAX_CONTENT_LENGTH"] = MAX_UPLOAD_MB * 1024 * 1024
 
 trainer = Trainer(DATA_DIR)
+
+
+@app.errorhandler(413)
+def file_too_large(_exc):
+    return jsonify({
+        "ok": False,
+        "error": f"上传文件过大（上限 {MAX_UPLOAD_MB} MB）",
+    }), 413
 
 
 @app.get("/")
@@ -43,16 +93,37 @@ def start_training():
     epochs = request.form.get("epochs", "1")
 
     # Keep each upload in its own freshly created directory; the file is
-    # untrusted input, never interpreted as code.
-    _ensure_dirs()
-    upload_dir = tempfile.mkdtemp(prefix="upload-", dir=UPLOAD_DIR)
+    # untrusted input, never interpreted as code. The trainer writes its
+    # row-wise label/index staging files into the same directory so that
+    # removing this one tree cleans up everything for the attempt.
+    upload_dir = create_upload_dir()
     csv_path = os.path.join(upload_dir, "data.csv")
-    upload.save(csv_path)
+
+    def _cleanup_upload() -> None:
+        shutil.rmtree(upload_dir, ignore_errors=True)
 
     try:
-        result = trainer.start(csv_path, seed, epochs)
+        try:
+            upload.save(csv_path)
+        finally:
+            # Release the multipart spool/temp file immediately; large
+            # uploads must not leave a second copy behind in /tmp.
+            upload.close()
+        result = trainer.start(
+            csv_path, seed, epochs,
+            work_dir=upload_dir, on_terminal=_cleanup_upload)
     except TrainingError as exc:
+        # Validation failure or rejected resume/start: remove this upload
+        # and its staging files. trainer.start never touched an existing
+        # checkpoint, so original progress is preserved.
+        _cleanup_upload()
         return jsonify({"ok": False, "error": str(exc)}), 400
+    except Exception:
+        _cleanup_upload()
+        raise
+
+    # On success of start(), the worker invokes _cleanup_upload when the run
+    # finishes or errors; nothing to remove synchronously here.
     return jsonify({"ok": True, **result})
 
 
